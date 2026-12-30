@@ -1,0 +1,23 @@
+[package]
+name = "corvi-browser-setup"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Pick and install web browsers from Flathub on first login (corvi)"
+repository = "https://github.com/STiAT/corvi-browser-setup"
+
+[dependencies]
+tokio = { version = "1", features = ["process", "io-util"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+rev = "a5384bc"
+default-features = false
+features = ["winit", "tokio", "wayland", "dbus-config"]
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util"] }
