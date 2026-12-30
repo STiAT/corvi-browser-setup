@@ -12,13 +12,18 @@ use cosmic::iced::{Alignment, Length, Size, window};
 use cosmic::prelude::*;
 use cosmic::{executor, widget};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() -> cosmic::iced::Result {
     let autostart = std::env::args().any(|a| a == "--autostart");
-    if autostart && setup::is_done(&setup::config_home()) {
-        // Already finished or skipped once: stay quiet on later logins.
-        return Ok(());
+    if autostart {
+        if setup::is_done(&setup::config_home()) {
+            // Already finished or skipped once: stay quiet on later logins.
+            return Ok(());
+        }
+        if !wait_for_initial_setup() {
+            return Ok(());
+        }
     }
 
     let settings = Settings::default()
@@ -29,6 +34,33 @@ fn main() -> cosmic::iced::Result {
                 .min_height(480.0),
         );
     cosmic::app::run::<App>(settings, ())
+}
+
+/// On first login, COSMIC's own setup wizard starts at the same time. Wait
+/// (without a window) until it's finished, so the browser setup comes after
+/// it. Returns false if the wizard was closed without finishing; it starts
+/// again on the next login, and so does this.
+fn wait_for_initial_setup() -> bool {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let installed = Path::new(setup::INITIAL_SETUP_BIN).exists();
+    let interval = std::time::Duration::from_secs(2);
+    let mut idle_secs = 0;
+    loop {
+        let done = setup::initial_setup_marker(&home).exists();
+        let running = setup::initial_setup_running(Path::new("/proc"));
+        match setup::next_wait_step(installed, done, running, idle_secs) {
+            setup::WaitStep::Show => return true,
+            setup::WaitStep::GiveUp => return false,
+            setup::WaitStep::Wait => {
+                std::thread::sleep(interval);
+                idle_secs = if running {
+                    0
+                } else {
+                    idle_secs + interval.as_secs()
+                };
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

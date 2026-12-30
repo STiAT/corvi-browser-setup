@@ -12,6 +12,12 @@ them from Flathub.
 - Browsers already installed **for the user** are shown as such and can't be
   picked again. System-wide Flatpaks are never used or counted; every
   `flatpak` call the app makes uses `--user`.
+- **Runs after COSMIC's first-run wizard.** Started with `--autostart` on login,
+  it first waits (without a window) until `cosmic-initial-setup` is finished,
+  i.e. until `~/.config/cosmic-initial-setup-done` exists, and opens then. If
+  the wizard isn't installed or already finished, it opens right away. If the
+  wizard is closed without finishing, it exits after 60 seconds and tries again
+  on the next login, together with the wizard.
 - After a successful install, or after *Skip*, it doesn't start again for that
   user (marker: `~/.config/corvi/browser-setup-done`). Started with
   `--autostart`, it exits right away once that marker exists.

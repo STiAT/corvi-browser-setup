@@ -263,6 +263,64 @@ pub async fn refresh_appstream() -> Result<(), String> {
     .await
 }
 
+/// COSMIC's first-run wizard. If it's installed and not finished yet, the
+/// browser setup waits for it on login, so the two don't open at once.
+pub const INITIAL_SETUP_BIN: &str = "/usr/bin/cosmic-initial-setup";
+
+/// The file cosmic-initial-setup creates when the user finishes (or skips) it.
+/// It uses ~/.config, not $XDG_CONFIG_HOME.
+pub fn initial_setup_marker(home: &Path) -> PathBuf {
+    home.join(".config").join("cosmic-initial-setup-done")
+}
+
+/// Whether a cosmic-initial-setup process is running (looks through /proc).
+pub fn initial_setup_running(proc_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let is_pid = entry
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit());
+        is_pid
+            && std::fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
+                let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+                Path::new(&*String::from_utf8_lossy(argv0))
+                    .file_name()
+                    .is_some_and(|name| name == "cosmic-initial-setup")
+            })
+    })
+}
+
+/// How long to keep waiting when the wizard isn't finished but also isn't
+/// running (it may still be starting up right after login).
+pub const INITIAL_SETUP_GRACE_SECS: u64 = 60;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitStep {
+    /// Open the browser setup now.
+    Show,
+    /// Check again in a moment.
+    Wait,
+    /// The wizard was closed without finishing; it comes back on the next
+    /// login, so try again then.
+    GiveUp,
+}
+
+/// Decides whether to open now, keep waiting for the wizard, or give up.
+/// `idle_secs` is how long the wizard has been unfinished and not running.
+pub fn next_wait_step(installed: bool, done: bool, running: bool, idle_secs: u64) -> WaitStep {
+    if !installed || done {
+        WaitStep::Show
+    } else if running || idle_secs < INITIAL_SETUP_GRACE_SECS {
+        WaitStep::Wait
+    } else {
+        WaitStep::GiveUp
+    }
+}
+
 /// Whether a Flatpak app is already installed for this user. System-wide
 /// Flatpaks don't count: browsers are always installed per user.
 pub fn is_installed(id: &str) -> bool {
@@ -524,6 +582,50 @@ mod tests {
         assert_eq!(
             find_icon_with_bundled(&bundled, &dirs, "com.brave.Browser"),
             None
+        );
+    }
+
+    #[test]
+    fn waits_for_cosmic_initial_setup() {
+        use WaitStep::*;
+        // wizard not installed, or already finished: open right away
+        assert_eq!(next_wait_step(false, false, false, 0), Show);
+        assert_eq!(next_wait_step(true, true, true, 0), Show);
+        // wizard running: wait, however long it takes
+        assert_eq!(next_wait_step(true, false, true, 0), Wait);
+        assert_eq!(next_wait_step(true, false, true, 10_000), Wait);
+        // not running yet right after login: wait a little
+        assert_eq!(next_wait_step(true, false, false, 0), Wait);
+        // closed without finishing: give up until the next login
+        assert_eq!(
+            next_wait_step(true, false, false, INITIAL_SETUP_GRACE_SECS),
+            GiveUp
+        );
+    }
+
+    #[test]
+    fn detects_running_wizard_in_proc() {
+        let proc_dir = tmp("proc");
+        let add = |pid: &str, cmdline: &[u8]| {
+            let d = proc_dir.join(pid);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cmdline"), cmdline).unwrap();
+        };
+        add("100", b"/usr/bin/cosmic-panel\0");
+        std::fs::create_dir_all(proc_dir.join("self")).unwrap();
+        assert!(!initial_setup_running(&proc_dir));
+        add("200", b"cosmic-initial-setup-helper\0");
+        assert!(!initial_setup_running(&proc_dir));
+        add("300", b"/usr/bin/cosmic-initial-setup\0--flag\0");
+        assert!(initial_setup_running(&proc_dir));
+        assert!(!initial_setup_running(&proc_dir.join("missing")));
+    }
+
+    #[test]
+    fn initial_setup_marker_is_in_dot_config() {
+        assert_eq!(
+            initial_setup_marker(Path::new("/home/u")),
+            Path::new("/home/u/.config/cosmic-initial-setup-done")
         );
     }
 
