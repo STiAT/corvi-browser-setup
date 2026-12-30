@@ -263,10 +263,11 @@ pub async fn refresh_appstream() -> Result<(), String> {
     .await
 }
 
-/// Whether a Flatpak app is already installed (user or system).
+/// Whether a Flatpak app is already installed for this user. System-wide
+/// Flatpaks don't count: browsers are always installed per user.
 pub fn is_installed(id: &str) -> bool {
     std::process::Command::new("flatpak")
-        .args(["info", id])
+        .args(["info", "--user", id])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -363,7 +364,7 @@ mod tests {
             (
                 "flatpak",
                 format!(
-                    "echo \"flatpak $*\" >> {log}\n[ \"$1\" = install ] && {{ echo 'error: Unable to connect' >&2; exit {flatpak_install_exit}; }}\n[ \"$1\" = info ] && {{ grep -qxF \"$2\" {installed} 2>/dev/null; exit $?; }}\nexit 0",
+                    "echo \"flatpak $*\" >> {log}\n[ \"$1\" = install ] && {{ echo 'error: Unable to connect' >&2; exit {flatpak_install_exit}; }}\n[ \"$1\" = info ] && {{ for a; do last=$a; done; grep -qxF \"$last\" {installed} 2>/dev/null; exit $?; }}\nexit 0",
                     log = log.display(),
                     installed = dir.join("installed").display()
                 ),
@@ -425,6 +426,22 @@ mod tests {
             parse_ron_string_list(&dock)[..2],
             ["com.brave.Browser", "org.mozilla.firefox"]
         );
+
+        // Catalog refresh and the installed check are per user as well
+        with_path(&dir, || {
+            rt.block_on(refresh_appstream()).unwrap();
+            is_installed("org.mozilla.firefox");
+        });
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        let flatpak_calls: Vec<&str> = calls
+            .lines()
+            .filter(|l| l.starts_with("flatpak "))
+            .collect();
+        assert_eq!(flatpak_calls.len(), 5, "{flatpak_calls:?}");
+        for call in flatpak_calls {
+            assert!(call.contains(" --user"), "not a user call: {call}");
+            assert!(!call.contains("--system"), "system call: {call}");
+        }
 
         // 2. Failure: error is reported, nothing pinned
         let dir = tmp("install-fail");

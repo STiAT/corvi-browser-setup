@@ -9,7 +9,9 @@ them from Flathub.
   password is needed.
 - The first browser picked becomes the **default browser**, and all picked
   browsers are **pinned to the dock**.
-- Browsers that are already installed are shown as such and can't be picked again.
+- Browsers already installed **for the user** are shown as such and can't be
+  picked again. System-wide Flatpaks are never used or counted; every
+  `flatpak` call the app makes uses `--user`.
 - After a successful install, or after *Skip*, it doesn't start again for that
   user (marker: `~/.config/corvi/browser-setup-done`). Started with
   `--autostart`, it exits right away once that marker exists.
