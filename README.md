@@ -8,7 +8,10 @@ them from Flathub.
 - Browsers are installed as **user Flatpaks** (`flatpak install --user`), so no
   password is needed.
 - The first browser picked becomes the **default browser**, and all picked
-  browsers are **pinned to the dock**.
+  browsers are **pinned to the dock**. Because the COSMIC dock only reads the
+  installed apps when it starts, the app then ends the user's dock process
+  (`cosmic-app-list`, exact name match); the panel starts it again right away
+  and the new entries show with icon and work.
 - Browsers already installed **for the user** are shown as such and can't be
   picked again. System-wide Flatpaks are never used or counted; every
   `flatpak` call the app makes uses `--user`.

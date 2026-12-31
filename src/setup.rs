@@ -143,6 +143,25 @@ pub fn default_browser_command(id: &str) -> Vec<String> {
     ]
 }
 
+/// The COSMIC dock reads the installed apps only when it starts, so a
+/// browser pinned right after installing shows up empty (no icon, doesn't
+/// start). Ending the dock process makes the panel start it again at once,
+/// and the new dock sees the browser. Returns None if no dock is running.
+pub fn dock_restart_command(proc_dir: &Path, uid: u32) -> Option<Vec<String>> {
+    let pids = find_processes(proc_dir, "cosmic-app-list", Some(uid));
+    if pids.is_empty() {
+        return None;
+    }
+    let mut cmd = vec!["kill".to_string(), "-TERM".to_string()];
+    cmd.extend(pids.iter().map(u32::to_string));
+    Some(cmd)
+}
+
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
 async fn run(cmd: &[String]) -> Result<(), String> {
     let output = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -184,6 +203,18 @@ pub async fn install_into(
     }
     pin_to_dock(config_home, system_favorites, &refs)
         .map_err(|e| format!("could not pin to the dock: {e}"))?;
+    // Not fatal: without it the dock entry works after the next login.
+    let proc_dir = std::env::var_os("CORVI_PROC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/proc"));
+    match current_uid().and_then(|uid| dock_restart_command(&proc_dir, uid)) {
+        Some(cmd) => {
+            if let Err(e) = run(&cmd).await {
+                eprintln!("could not restart the dock: {e}");
+            }
+        }
+        None => eprintln!("no running dock found to restart"),
+    }
     Ok(())
 }
 
@@ -273,25 +304,34 @@ pub fn initial_setup_marker(home: &Path) -> PathBuf {
     home.join(".config").join("cosmic-initial-setup-done")
 }
 
+/// PIDs of processes whose program name (argv[0] without its folder) is
+/// exactly `name`, optionally only those of user `uid`. Unlike `pkill`, this
+/// isn't cut off at 15 characters, so similar names never match.
+pub fn find_processes(proc_dir: &Path, name: &str, uid: Option<u32>) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            if let Some(uid) = uid
+                && entry.metadata().ok()?.uid() != uid
+            {
+                return None;
+            }
+            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let argv0 = cmdline.split(|b| *b == 0).next()?;
+            let argv0 = String::from_utf8_lossy(argv0);
+            (Path::new(&*argv0).file_name()? == name).then_some(pid)
+        })
+        .collect()
+}
+
 /// Whether a cosmic-initial-setup process is running (looks through /proc).
 pub fn initial_setup_running(proc_dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc_dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let is_pid = entry
-            .file_name()
-            .to_string_lossy()
-            .bytes()
-            .all(|b| b.is_ascii_digit());
-        is_pid
-            && std::fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
-                let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
-                Path::new(&*String::from_utf8_lossy(argv0))
-                    .file_name()
-                    .is_some_and(|name| name == "cosmic-initial-setup")
-            })
-    })
+    !find_processes(proc_dir, "cosmic-initial-setup", None).is_empty()
 }
 
 /// How long to keep waiting when the wizard isn't finished but also isn't
@@ -431,6 +471,7 @@ mod tests {
                 "xdg-mime",
                 format!("echo \"xdg-mime $*\" >> {}", log.display()),
             ),
+            ("kill", format!("echo \"kill $*\" >> {}", log.display())),
         ] {
             let path = bin.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -468,17 +509,26 @@ mod tests {
             "com.brave.Browser".to_string(),
             "org.mozilla.firefox".to_string(),
         ];
+        // a fake /proc with this user's dock as PID 4242
+        let proc_dir = dir.join("proc");
+        std::fs::create_dir_all(proc_dir.join("4242")).unwrap();
+        std::fs::write(proc_dir.join("4242/cmdline"), b"cosmic-app-list\0").unwrap();
+        // SAFETY: see with_path
+        unsafe { std::env::set_var("CORVI_PROC_DIR", &proc_dir) };
         let result = with_path(&dir, || rt.block_on(install_into(&config, &system, ids)));
+        unsafe { std::env::remove_var("CORVI_PROC_DIR") };
         assert_eq!(result, Ok(()));
         let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         let calls: Vec<&str> = calls.lines().collect();
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[0].starts_with("flatpak remote-add --user --if-not-exists flathub"));
         assert_eq!(
             calls[1],
             "flatpak install --user --noninteractive -y flathub com.brave.Browser org.mozilla.firefox"
         );
         assert!(calls[2].starts_with("xdg-mime default com.brave.Browser.desktop"));
+        // the dock is restarted last, after pinning, only for this user
+        assert_eq!(calls[3], "kill -TERM 4242");
         let dock = std::fs::read_to_string(user_favorites_path(&config)).unwrap();
         assert_eq!(
             parse_ron_string_list(&dock)[..2],
@@ -619,6 +669,33 @@ mod tests {
         add("300", b"/usr/bin/cosmic-initial-setup\0--flag\0");
         assert!(initial_setup_running(&proc_dir));
         assert!(!initial_setup_running(&proc_dir.join("missing")));
+    }
+
+    #[test]
+    fn finds_only_exact_process_names_of_this_user() {
+        use std::os::unix::fs::MetadataExt;
+        let proc_dir = tmp("proc-exact");
+        let add = |pid: &str, cmdline: &[u8]| {
+            let d = proc_dir.join(pid);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cmdline"), cmdline).unwrap();
+        };
+        add("10", b"/usr/bin/cosmic-app-list\0");
+        add("11", b"cosmic-app-list2\0"); // same first 15 characters
+        add("12", b"cosmic-panel\0");
+        add("13", b"\0"); // kernel threads have an empty cmdline
+        let me = std::fs::metadata(&proc_dir).unwrap().uid();
+        assert_eq!(find_processes(&proc_dir, "cosmic-app-list", Some(me)), [10]);
+        assert!(find_processes(&proc_dir, "cosmic-app-list", Some(me + 1)).is_empty());
+        assert_eq!(
+            dock_restart_command(&proc_dir, me),
+            Some(vec![
+                "kill".to_string(),
+                "-TERM".to_string(),
+                "10".to_string()
+            ])
+        );
+        assert_eq!(dock_restart_command(&proc_dir, me + 1), None);
     }
 
     #[test]
